@@ -43,8 +43,8 @@ class Settings:
     data_dir: Path = _path("KORENEXT_DATA_DIR", ROOT / ".koreagent-next")
     user_skills_dir: Path = _path("KORENEXT_USER_SKILLS_DIR", Path.home() / ".koreagent-next" / "skills")
     workspace_dir: Path = _path("KORENEXT_WORKSPACE_DIR", ROOT / "workspace")
-    # Independent safety fuse for runs using the unlimited budget mode.
-    # Keep the default aligned with the documented local configuration.
+    # Deprecated and ignored by the execution loop. Retained so older launchers
+    # and .env files remain readable; only the selected run budget limits counts.
     max_steps: int = int(os.getenv("KORENEXT_MAX_STEPS", "20"))
     run_warning_tokens: int = int(os.getenv("KORENEXT_RUN_WARNING_TOKENS", "80000"))
     run_finalization_tokens: int = int(os.getenv("KORENEXT_RUN_FINALIZATION_TOKENS", "100000"))

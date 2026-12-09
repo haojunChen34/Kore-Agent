@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 
 
 def explicitly_read_only(text: str) -> bool:
-    return bool(re.search(r'(?:本轮|全程|仅|只进行)?只读(?:检查|分析|审查|操作|模式|任务|[，。；\s]|$)|\bread[- ]only\b|不要(?:创建|修改|写入)[^。；\n]{0,30}文件', text, re.I))
+    # Compatibility helper: object-scoped restrictions no longer disable a whole run.
+    from .execution_permissions import request_scope
+    return request_scope(text)[0] == "readonly"
 
 
 def execution_observations(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:

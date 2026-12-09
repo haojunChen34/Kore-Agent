@@ -19,10 +19,11 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from .config import Settings
+from .execution_permissions import ExecutionPermissions, validate_write_path, write_scoped_output
 from .mcp import McpManager, McpToolError
 from .research import WebResearchService, isolate_web_content, source_trust
 from .sandbox import SandboxSupervisor
-from .security import TOKEN
+from .security import TOKEN, redact_text
 
 EventSink = Callable[[str, dict[str, Any]], Awaitable[None]]
 ApprovalGate = Callable[[str, str, dict[str, Any], str], Awaitable[bool]]
@@ -783,6 +784,19 @@ class ModelClient:
                 pass
             raise
 
+    @staticmethod
+    def _raise_for_stream_error(payload: dict[str, Any]) -> None:
+        """An SSE stream can report failure after HTTP headers said 200."""
+        kind = str(payload.get("type") or "")
+        failed = kind in {"error", "response.failed", "response.incomplete"}
+        error = payload.get("error")
+        if not error and failed:
+            response = payload.get("response") or {}
+            error = response.get("error") or response.get("incomplete_details") or {"type": kind}
+        if error:
+            detail = json.dumps(error, ensure_ascii=False) if isinstance(error, dict) else str(error)
+            raise RuntimeError("Model provider stream error: " + redact_text(detail, max_chars=800))
+
     async def _openai_compatible(
         self,
         messages: list[dict[str, Any]],
@@ -896,6 +910,7 @@ class ModelClient:
                         chunk = json.loads(raw)
                     except json.JSONDecodeError:
                         continue
+                    self._raise_for_stream_error(chunk)
                     if chunk.get("usage"):
                         usage = chunk["usage"]
                     choices = chunk.get("choices") or []
@@ -1048,6 +1063,7 @@ class ModelClient:
                         event = json.loads(raw)
                     except json.JSONDecodeError:
                         continue
+                    self._raise_for_stream_error(event)
                     kind = str(event.get("type") or "")
                     if kind == "response.output_text.delta":
                         delta = str(event.get("delta") or "")
@@ -1242,6 +1258,7 @@ class ModelClient:
                         event = json.loads(line[5:].strip())
                     except json.JSONDecodeError:
                         continue
+                    self._raise_for_stream_error(event)
                     kind = event.get("type")
                     if kind == "message_start":
                         usage.update((event.get("message") or {}).get("usage") or {})
@@ -1328,7 +1345,7 @@ class ToolExecutor:
         remember: Callable[..., Awaitable[Any]],
         mcp: McpManager,
         services: Any | None = None,
-        *, read_only: bool = False,
+        *, read_only: bool = False, execution_permissions: ExecutionPermissions | None = None,
     ):
         self.settings = settings
         self.approve = approve
@@ -1339,13 +1356,31 @@ class ToolExecutor:
         self.sandbox = SandboxSupervisor(settings.workspace_dir)
         self.activated_tools: set[str] = set()
         self.read_only = read_only
+        self.execution_permissions = execution_permissions or ExecutionPermissions(
+            "readonly" if read_only else "normal", str(self.sandbox._canonical(self.sandbox.workspace)))
 
     def permits(self, name: str) -> bool:
-        if not self.read_only:
+        restricted = self.read_only or self.execution_permissions.restricted
+        if not restricted:
             return True
+        if self.execution_permissions.mode == "scoped" and not self.read_only:
+            # Generic subprocesses and opaque MCP writes cannot enforce per-file scope.
+            return name in READ_ONLY_TOOLS | {"write_file", "publish_file", "artifact_publish"} | ({"shell"} if self.execution_permissions.process_allowed and self.supports_build_process() else set())
+        if self.execution_permissions.mode == "build" and not self.read_only:
+            return name in READ_ONLY_TOOLS | {"write_file", "publish_file", "artifact_publish"} | ({"shell"} if self.supports_build_process() else set())
         if name.startswith("mcp__"):
             return self.mcp.is_read_only(name)
         return name in READ_ONLY_TOOLS
+
+    def supports_build_process(self) -> bool:
+        from .process_scope import build_process_available
+        return build_process_available()
+
+    def permission_state(self) -> dict[str, Any]:
+        policy = self.execution_permissions
+        if self.read_only and policy.mode != "readonly":
+            policy = ExecutionPermissions("readonly", str(self.sandbox.workspace), reason="explicit_readonly_override")
+        return {"read_only": policy.mode == "readonly", "execution_permissions": policy.to_dict()}
 
     def tool_definitions(self, mode: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         available = builtin_tool_definitions(mode)
@@ -1393,7 +1428,7 @@ class ToolExecutor:
     ) -> str:
         if not self.permits(name):
             raise PermissionError(f"Tool {name} is not available in this read-only run")
-        if self.read_only and name == 'http_request' and str(arguments.get('method') or 'GET').upper() not in {'GET', 'HEAD'}:
+        if (self.read_only or self.execution_permissions.restricted) and name == 'http_request' and str(arguments.get('method') or 'GET').upper() not in {'GET', 'HEAD'}:
             raise PermissionError('Only GET/HEAD are available in this read-only run')
         if mode == "plan" and name not in PLAN_ALLOWED_TOOLS:
             raise PermissionError(f"Tool {name} is not available in plan mode")
@@ -1448,10 +1483,18 @@ class ToolExecutor:
                 entries.append(str(item.relative_to(self.sandbox.workspace)) + suffix)
             return "\n".join(entries)
         if name == "write_file":
-            await self._require_approval(run_id, call_id, name, arguments, "写入工作区文件")
-            path = self.resolve(str(arguments.get("path", "")))
-            path.parent.mkdir(parents=True, exist_ok=True)
+            raw = str(arguments.get("path", ""))
             content = str(arguments.get("content", ""))
+            if self.execution_permissions.mode in {"scoped", "build"}:
+                # Check before asking for approval; a rejected target must never
+                # turn into an approval card implying that it can be authorized.
+                validate_write_path(self.execution_permissions, self.sandbox, raw)
+            await self._require_approval(run_id, call_id, name, arguments, "写入工作区文件")
+            if self.execution_permissions.mode in {"scoped", "build"}:
+                write_scoped_output(self.execution_permissions, self.sandbox, raw, content)
+                return f"Wrote {len(content.encode('utf-8'))} bytes to {Path(raw).name}"
+            path = self.resolve(raw)
+            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
             return f"Wrote {len(content.encode('utf-8'))} bytes to {path.name}"
         if name == "shell":
@@ -1460,13 +1503,18 @@ class ToolExecutor:
             argv = shlex.split(command, posix=os.name != "nt")
             if not argv:
                 return "Empty command"
-            result = await self.sandbox.run(
-                argv[0],
-                argv[1:],
-                timeout=float(arguments.get("timeout_seconds", 120)),
-                filesystem="workspace",
-                network="allowed",
-            )
+            if self.execution_permissions.mode == "scoped":
+                from .scoped_process import run_scoped_process
+                result = await run_scoped_process(self.execution_permissions, argv, self.sandbox.workspace,
+                    float(arguments.get("timeout_seconds", 120)))
+            elif self.execution_permissions.mode == "build":
+                from .process_scope import run_build_process
+                result = await run_build_process(self.execution_permissions, argv, self.sandbox.workspace,
+                    float(arguments.get("timeout_seconds", 120)))
+            else:
+                result = await self.sandbox.run(
+                    argv[0], argv[1:], timeout=float(arguments.get("timeout_seconds", 120)),
+                    filesystem="workspace", network="allowed")
             output = result.stdout + (f"\n[stderr]\n{result.stderr}" if result.stderr else "")
             return f"exit_code={result.returncode}\n{output[-40_000:]}"
         if name == "get_current_time":
@@ -1503,6 +1551,8 @@ class ToolExecutor:
             await self._audit_web_access("http_request", arguments)
             return await self._http_request(method, arguments)
         if name == "publish_file":
+            if self.execution_permissions.mode in {"scoped", "build"}:
+                validate_write_path(self.execution_permissions, self.sandbox, str(arguments.get("path", "")))
             path = self.resolve(str(arguments.get("path", "")))
             artifact = await self.publish(
                 path=path,
@@ -1516,6 +1566,8 @@ class ToolExecutor:
             if bool(path_value) == bool(url_value):
                 raise ValueError("Provide exactly one of path or url")
             if path_value:
+                if self.execution_permissions.mode in {"scoped", "build"}:
+                    validate_write_path(self.execution_permissions, self.sandbox, str(path_value))
                 artifact = await self.publish(
                     path=self.resolve(str(path_value)),
                     title=str(arguments.get("title") or Path(str(path_value)).name),
@@ -1523,6 +1575,8 @@ class ToolExecutor:
                     run_id=run_id,
                 )
             else:
+                if self.execution_permissions.mode in {"scoped", "build"}:
+                    raise PermissionError("Scoped local-output permission does not authorize URL publication")
                 await self._validate_public_url(str(url_value))
                 artifact = await self.services.publish_url_artifact(
                     url=str(url_value),

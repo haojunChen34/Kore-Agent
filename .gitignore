@@ -61,6 +61,8 @@ evals/memory/
 evals/memprobe/
 evals/longmemeval/
 evals/dolphinbench/
+evals/v5/
+evals/EVAL_V5_GUIDE.md
 evals/personal_agent_memory_eval*.json
 docs/MEMORY_TEST_PLAN.md
 docs/*memory*-tests.json

@@ -26,7 +26,8 @@ from .context import ContextDecision, ContextManager, context_window_info
 from .database import Database
 from .errors import RpcFault
 from .evidence import EvidenceStore
-from .execution_quality import completion_instruction, explicitly_read_only
+from .execution_permissions import restore_permissions
+from .execution_quality import completion_instruction
 from .external_information import (
     analysis_prompt,
     default_analysis,
@@ -802,7 +803,7 @@ class Application:
         )
         return {
             "name": "KoreAgent Next",
-            "version": "0.2.0",
+            "version": "0.2.1",
             "provider": model_view.get("active_provider") or self.settings.provider,
             "model": model_view.get("active_model") or self.settings.model,
             "database": str(self.settings.database),
@@ -2655,6 +2656,7 @@ class Application:
                 total = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
                 start_step = 1
                 model_calls = 0
+            execution_permissions = restore_permissions(recovery_state, run["user_message"], self.settings.workspace_dir)
             tools = ToolExecutor(
                 replace(
                     self.settings,
@@ -2667,10 +2669,19 @@ class Application:
                 self.remember,
                 self.mcp_manager,
                 self,
-                read_only=bool((recovery_state or {}).get('read_only', explicitly_read_only(run['user_message']))),
+                read_only=execution_permissions.mode == "readonly",
+                execution_permissions=execution_permissions,
             )
             if recovery_state:
                 tools.activated_tools.update(recovery_state.get("activated_tools", []))
+            permission_guidance = execution_permissions.guidance()
+            if permission_guidance:
+                # Keep the bounded permission notice in the leading system message
+                # so summarization or recovery cannot present writes as unrestricted.
+                system_content = str(model_messages[0].get("content") or "")
+                if permission_guidance not in system_content:
+                    model_messages[0] = {**model_messages[0], "content": system_content + "\n\n" + permission_guidance}
+                await self._event(run, "execution_permissions_configured", **tools.permission_state())
             final = ""
             research_packets: list[dict[str, Any]] = []
             delivery_review_done = bool((recovery_state or {}).get('delivery_review_done', False))
@@ -2719,35 +2730,13 @@ class Application:
                     return None
 
             while True:
-                # ``max_steps`` is an independent safety fuse for unlimited
-                # runs.  In custom-budget mode the user-selected model-call
-                # allowance is the authoritative execution ceiling; the
-                # legacy 12-step default must not truncate a 24-call task.
-                # ``before_request`` may grant the one progress-based
-                # extension, so calculate the effective limit after it has
-                # updated the controller.
-                configured_step_limit = max(1, int(self.settings.max_steps))
-                if steps >= configured_step_limit and not controller.budget.config.enabled:
-                    raise RuntimePolicyError(
-                        f"Maximum step limit ({configured_step_limit}) reached",
-                        stop_reason="max_steps",
-                    )
+                # The selected cumulative budget is the only count ceiling.
+                # Unlimited runs continue until completion, user interruption,
+                # an execution error, or an existing tool/policy protection.
+                # Legacy max_steps must not silently cap either budget mode.
                 steps += 1
                 action, budget_events = controller.before_request(total, model_calls)
                 run_budget = controller.budget
-                effective_step_limit = (
-                    max(configured_step_limit, int(run_budget.config.hard_model_calls or 0))
-                    if run_budget.config.enabled
-                    else configured_step_limit
-                )
-                # Let the budget controller report its own stop/finalization
-                # reason when the call allowance is reached. The step fuse is
-                # only a fallback for an unexpected state beyond that policy.
-                if steps > effective_step_limit and action not in {"stop", "final"}:
-                    raise RuntimePolicyError(
-                        f"Maximum step limit ({effective_step_limit}) reached",
-                        stop_reason="max_steps",
-                    )
                 for budget_event in budget_events:
                     event_type = budget_event.pop("type")
                     await self._event(run, event_type, step=steps, **budget_event)
@@ -2874,6 +2863,8 @@ class Application:
                         "budget_state": controller.snapshot(),
                         "memory_verification_done": memory_verification_done,
                         "memory_check_context": memory_check_context,
+                        "delivery_review_done": delivery_review_done,
+                        **tools.permission_state(),
                     },
                 )
                 request = {
@@ -3006,7 +2997,7 @@ class Application:
                     # Review only tool-backed work, once, within the existing budget.
                     # This checks evidence availability; it does not prove semantic correctness.
                     review_tools = {m.get('name') for m in model_messages if m.get('role') == 'tool'} - {'memory_search', 'memory_read', 'memory_list', 'get_current_time'}
-                    if review_tools and run['mode'] != 'plan' and not delivery_review_done and not force_final and not final_tool_round and not after_call_budget.exceeded and steps < effective_step_limit:
+                    if review_tools and run['mode'] != 'plan' and not delivery_review_done and not force_final and not final_tool_round and not after_call_budget.exceeded:
                         task_state = None
                         if plan_task_id:
                             try:
@@ -3020,13 +3011,12 @@ class Application:
                         await self.checkpoints.save(run_id=run['id'], conversation_id=run['conversation_id'], sequence=steps,
                             state={'model_messages': model_messages, 'usage': total, 'next_step': steps + 1,
                                    'plan_task_id': plan_task_id, 'activated_tools': sorted(tools.activated_tools), 'model_calls': model_calls,
-                                   'budget_state': controller.snapshot(), 'delivery_review_done': True, 'read_only': tools.read_only,
+                                   'budget_state': controller.snapshot(), 'delivery_review_done': True, **tools.permission_state(),
                                    'memory_verification_done': memory_verification_done, 'memory_check_context': memory_check_context})
                         continue
                     # Memory-only verification is bounded, uses real read tools and
-                    # cannot exceed the existing model/step budget or privacy toggle.
+                    # cannot exceed the selected model budget or privacy toggle.
                     if (not memory_verification_done and not force_final and not final_tool_round and not after_call_budget.exceeded
-                            and steps < effective_step_limit
                             and (await self.profile_service.privacy()).get("memory_in_context_enabled", True)
                             and needs_memory_verification(run["user_message"], reply.content or "", model_messages,
                                 has_memory=any("Long-term memory index (reference facts" in str(m.get("content") or "")
@@ -3052,7 +3042,7 @@ class Application:
                                    "plan_task_id": plan_task_id, "activated_tools": sorted(tools.activated_tools),
                                    "model_calls": model_calls, "budget_state": controller.snapshot(),
                                    "memory_verification_done": memory_verification_done, "memory_check_context": memory_check_context,
-                                   "delivery_review_done": delivery_review_done, "read_only": tools.read_only})
+                                   "delivery_review_done": delivery_review_done, **tools.permission_state()})
                         continue
                     final = reply.content or ""
                     break
@@ -3155,7 +3145,7 @@ class Application:
                         "memory_verification_done": memory_verification_done,
                         "memory_check_context": memory_check_context,
                         "delivery_review_done": delivery_review_done,
-                        "read_only": tools.read_only,
+                        **tools.permission_state(),
                     },
                 )
             run.update(status="completed", updated_at=now(), completed_at=now(), stop_reason="completed")

@@ -1,4 +1,4 @@
-﻿import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { AlertTriangle, Plus, RefreshCw, RotateCcw, Trash2 } from 'lucide-react'
 import { rpc } from './rpc'
@@ -132,7 +132,7 @@ export function RunBudgetSettings({ data, contextWindow, refresh }: { data?: { m
       {valid&&Number.isFinite(total)&&total>0&&<p className="field-note">Token 预算基数：{contextWindow.toLocaleString()} × {multiplier} = {Math.floor(total).toLocaleString()}。提醒（80%）：{Math.floor(total*0.8).toLocaleString()}；收尾（90%）：{Math.floor(total*0.9).toLocaleString()}；上限（95%）：{Math.floor(total*0.95).toLocaleString()}。模型调用上限：{calls} 次。</p>}
       <p className="field-note">达到提醒后允许最后一轮必要工具调用。有新的有效资料或已确认动作时，最多自动扩展一次（原额度的 50%）；重复结果、失败和空结果不算进展，否则直接收尾。达到硬上限后停止后续调用。</p>
       {!valid&&<p className="form-error" role="alert">倍数须为 0.25～100，调用次数须为 3～100000 的整数。</p>}
-    </>:<p className="field-note">默认无限制：不触发运行预算提醒、收尾、自动扩展或模型调用次数上限；仍统计用量，并保留取消、重复工具调用检测、权限控制和独立的 Host 安全步数保护。</p>}
+    </>:<p className="field-note">无限制：不设本次运行累计 Token、模型调用次数或执行轮数上限。任务完成、手动中断或发生错误时停止；仍统计用量，并保留上下文压缩、重复工具调用检测、权限审批及单次模型请求和工具执行超时。</p>}
     <p className="field-note">保存后新任务生效。正在运行或从检查点恢复的任务沿用原预算。</p>
     <div className="row-actions"><button className="primary" onClick={() => save.mutate()} disabled={save.isPending||!valid}>{save.isPending?'保存中…':'保存运行预算'}</button></div>
     {save.error&&<p className="form-error" role="alert">保存失败：{String(save.error)}</p>}
